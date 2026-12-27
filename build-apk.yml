@@ -1,0 +1,649 @@
+name: Build Android APK
+
+# Upload only ONE file next to this workflow: OMR-PRO-CHECK.html (or index.html) in the repository root.
+# This workflow creates the whole Android project itself, builds it and gives you OMR-PRO-CHECK.apk.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Create Android project
+        run: |
+          set -e
+          HTML=$(ls index.html OMR-PRO-CHECK.html 2>/dev/null | head -1 || true)
+          if [ -z "$HTML" ]; then
+            echo "::error::OMR-PRO-CHECK.html is missing. Upload it to the repository root (same place as the README)."
+            exit 1
+          fi
+          echo "Using $HTML"
+          mkdir -p app/src/main/assets
+          cp "$HTML" app/src/main/assets/index.html
+          cat > settings.gradle <<'EOF_FILE_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "OMR PRO CHECK"
+          include ':app'
+          EOF_FILE_0
+          cat > build.gradle <<'EOF_FILE_1'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF_FILE_1
+          cat > gradle.properties <<'EOF_FILE_2'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF_FILE_2
+          mkdir -p app
+          cat > app/build.gradle <<'EOF_FILE_3'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.prk.omrprocheck'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.prk.omrprocheck'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      // installable APK without a private keystore (signed with the standard debug key)
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.core:core:1.13.1'
+              implementation 'androidx.webkit:webkit:1.11.0'
+          }
+          EOF_FILE_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission
+                  android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="28" />
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="false"
+                  android:theme="@style/Theme.OmrProCheck">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|locale|layoutDirection|fontScale">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF_FILE_4
+          mkdir -p app/src/main/java/com/prk/omrprocheck
+          cat > app/src/main/java/com/prk/omrprocheck/MainActivity.java <<'EOF_FILE_5'
+          package com.prk.omrprocheck;
+
+          import android.Manifest;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          import androidx.annotation.NonNull;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import androidx.core.content.FileProvider;
+          import androidx.webkit.WebSettingsCompat;
+          import androidx.webkit.WebViewAssetLoader;
+          import androidx.webkit.WebViewFeature;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          /**
+           * OMR PRO CHECK - Android shell. The whole app (assets/index.html) runs inside a WebView that is served
+           * from a secure https origin, so camera, crypto, WebCodecs and storage behave like in Chrome.
+           * This class adds: camera permission, file chooser (+ camera capture), saving downloads to
+           * Downloads/OMR PRO CHECK, open/share of saved files and a back button that closes dialogs first.
+           */
+          public class MainActivity extends AppCompatActivity {
+              private static final String START_URL = "https://appassets.androidplatform.net/assets/index.html";
+              private static final int REQ_FILE = 1001;
+              private static final int REQ_CAMERA = 1002;
+              private static final int REQ_STORAGE = 1003;
+
+              private WebView web;
+              private ValueCallback<Uri[]> fileCallback;
+              private Uri cameraUri;
+              private PermissionRequest pendingWebPermission;
+              private boolean pendingCapture = false;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.parseColor("#14171C"));
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setSupportZoom(false);
+                  s.setBuiltInZoomControls(false);
+                  s.setDisplayZoomControls(false);
+                  s.setTextZoom(100);
+                  s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+                  // The app has its own dark design: never let the phone's light/dark mode recolour it.
+                  try {
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                          WebSettingsCompat.setAlgorithmicDarkeningAllowed(s, false);
+                      }
+                  } catch (Throwable ignored) { }
+                  try {
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                          WebSettingsCompat.setForceDark(s, WebSettingsCompat.FORCE_DARK_OFF);
+                      }
+                  } catch (Throwable ignored) { }
+
+                  final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                          .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                          .build();
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          return loader.shouldInterceptRequest(request.getUrl());
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri u = request.getUrl();
+                          if ("appassets.androidplatform.net".equals(u.getHost())) return false;
+                          try {
+                              startActivity(new Intent(Intent.ACTION_VIEW, u));
+                          } catch (Exception ignored) { }
+                          return true;
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  boolean wantsCamera = false;
+                                  for (String r : request.getResources()) {
+                                      if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) wantsCamera = true;
+                                  }
+                                  if (!wantsCamera) {
+                                      request.deny();
+                                      return;
+                                  }
+                                  if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                                          == PackageManager.PERMISSION_GRANTED) {
+                                      request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                                  } else {
+                                      pendingWebPermission = request;
+                                      ActivityCompat.requestPermissions(MainActivity.this,
+                                              new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+                                  }
+                              }
+                          });
+                      }
+
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (fileCallback != null) {
+                              fileCallback.onReceiveValue(null);
+                          }
+                          fileCallback = callback;
+                          try {
+                              if (params.isCaptureEnabled()) {
+                                  launchCamera();
+                              } else {
+                                  Intent intent = params.createIntent();
+                                  startActivityForResult(intent, REQ_FILE);
+                              }
+                          } catch (Exception e) {
+                              if (fileCallback != null) fileCallback.onReceiveValue(null);
+                              fileCallback = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.addJavascriptInterface(new Bridge(), "AndroidBridge");
+
+                  if (Build.VERSION.SDK_INT < 29
+                          && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(this,
+                              new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE);
+                  }
+
+                  web.loadUrl(START_URL);
+              }
+
+              private void launchCamera() {
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      pendingCapture = true;
+                      ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+                      return;
+                  }
+                  try {
+                      File dir = new File(getCacheDir(), "captures");
+                      if (!dir.exists()) dir.mkdirs();
+                      File f = File.createTempFile("scan_", ".jpg", dir);
+                      cameraUri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", f);
+                      Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                      i.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);
+                      i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      startActivityForResult(i, REQ_FILE);
+                  } catch (Exception e) {
+                      if (fileCallback != null) fileCallback.onReceiveValue(null);
+                      fileCallback = null;
+                      cameraUri = null;
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode != REQ_FILE || fileCallback == null) return;
+                  Uri[] result = null;
+                  if (resultCode == RESULT_OK) {
+                      if (data != null && data.getClipData() != null) {
+                          int n = data.getClipData().getItemCount();
+                          result = new Uri[n];
+                          for (int i = 0; i < n; i++) result[i] = data.getClipData().getItemAt(i).getUri();
+                      } else if (data != null && data.getData() != null) {
+                          result = new Uri[]{data.getData()};
+                      } else if (cameraUri != null) {
+                          result = new Uri[]{cameraUri};
+                      }
+                  }
+                  fileCallback.onReceiveValue(result);
+                  fileCallback = null;
+                  cameraUri = null;
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == REQ_CAMERA) {
+                      boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                      if (pendingWebPermission != null) {
+                          if (ok) pendingWebPermission.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                          else pendingWebPermission.deny();
+                          pendingWebPermission = null;
+                      }
+                      if (pendingCapture) {
+                          pendingCapture = false;
+                          if (ok) {
+                              launchCamera();
+                          } else {
+                              if (fileCallback != null) fileCallback.onReceiveValue(null);
+                              fileCallback = null;
+                              toast("Camera permission is needed to take a photo of the OMR sheet.");
+                          }
+                      }
+                  }
+              }
+
+              private void toast(final String msg) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                      }
+                  });
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (web != null) web.onResume();
+              }
+
+              @Override
+              protected void onPause() {
+                  if (web != null) web.onPause();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (web != null) {
+                      web.destroy();
+                      web = null;
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              @SuppressWarnings("deprecation")
+              public void onBackPressed() {
+                  final String js = "(function(){var m=document.querySelector('.modal:not(.hidden),.fx-modal:not([hidden])');"
+                          + "var p=document.getElementById('dlPop');"
+                          + "if(m||(p&&!p.hidden)){document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));return 'handled';}"
+                          + "return 'exit';})()";
+                  web.evaluateJavascript(js, new ValueCallback<String>() {
+                      @Override
+                      public void onReceiveValue(String value) {
+                          if (value == null || !value.contains("handled")) {
+                              finish();
+                          }
+                      }
+                  });
+              }
+
+              /** Functions the web page calls through window.AndroidBridge */
+              public class Bridge {
+                  private OutputStream out;
+                  private Uri savedUri;
+                  private File savedFile;
+                  private String savedName = "file";
+
+                  private String clean(String n) {
+                      if (n == null || n.trim().isEmpty()) return "file";
+                      return n.replaceAll("[\\\\/:*?\"<>|]", "_");
+                  }
+
+                  @JavascriptInterface
+                  public boolean isApk() {
+                      return true;
+                  }
+
+                  @JavascriptInterface
+                  public String begin(String fileName, String mimeType) {
+                      try {
+                          if (out != null) {
+                              try { out.close(); } catch (Exception ignored) { }
+                              out = null;
+                          }
+                          savedName = clean(fileName);
+                          String mime = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
+                          savedUri = null;
+                          savedFile = null;
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              ContentValues v = new ContentValues();
+                              v.put(MediaStore.MediaColumns.DISPLAY_NAME, savedName);
+                              v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                              v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OMR PRO CHECK");
+                              savedUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                              if (savedUri == null) return "ERR could not create file";
+                              out = getContentResolver().openOutputStream(savedUri);
+                          } else {
+                              File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "OMR PRO CHECK");
+                              if (!dir.exists()) dir.mkdirs();
+                              savedFile = new File(dir, savedName);
+                              out = new FileOutputStream(savedFile);
+                          }
+                          return "OK";
+                      } catch (Exception e) {
+                          return "ERR " + e.getMessage();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean chunk(String base64) {
+                      try {
+                          byte[] b = Base64.decode(base64, Base64.DEFAULT);
+                          out.write(b);
+                          return true;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String end() {
+                      try {
+                          out.flush();
+                          out.close();
+                          out = null;
+                          String result;
+                          if (savedUri != null) {
+                              result = savedUri.toString();
+                          } else {
+                              result = FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".fileprovider", savedFile).toString();
+                          }
+                          toast("Saved in Downloads > OMR PRO CHECK > " + savedName);
+                          return result;
+                      } catch (Exception e) {
+                          return "ERR " + e.getMessage();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void openFile(final String uri, final String mime) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  Intent i = new Intent(Intent.ACTION_VIEW);
+                                  i.setDataAndType(Uri.parse(uri), (mime == null || mime.isEmpty()) ? "*/*" : mime);
+                                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                  startActivity(Intent.createChooser(i, "Open with"));
+                              } catch (Exception e) {
+                                  toast("No app found to open this file.");
+                              }
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void shareFile(final String uri, final String mime) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  Intent i = new Intent(Intent.ACTION_SEND);
+                                  i.setType((mime == null || mime.isEmpty()) ? "*/*" : mime);
+                                  i.putExtra(Intent.EXTRA_STREAM, Uri.parse(uri));
+                                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                  startActivity(Intent.createChooser(i, "Share"));
+                              } catch (Exception e) {
+                                  toast("Could not share this file.");
+                              }
+                          }
+                      });
+                  }
+              }
+          }
+          EOF_FILE_5
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE_6'
+          <resources>
+              <string name="app_name">OMR PRO CHECK</string>
+          </resources>
+          EOF_FILE_6
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'EOF_FILE_7'
+          <resources>
+              <color name="bg">#14171C</color>
+              <color name="icon_bg">#1F242B</color>
+          </resources>
+          EOF_FILE_7
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/styles.xml <<'EOF_FILE_8'
+          <resources>
+              <!-- Always the app's own dark look: the phone's light/dark setting is ignored -->
+              <style name="Theme.OmrProCheck" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:forceDarkAllowed">false</item>
+                  <item name="android:windowSplashScreenBackground">@color/bg</item>
+              </style>
+          </resources>
+          EOF_FILE_8
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF_FILE_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="captures" path="captures/" />
+              <external-path name="downloads" path="Download/OMR PRO CHECK/" />
+          </paths>
+          EOF_FILE_9
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF_FILE_10'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#F1F3F8" android:pathData="M23,54 a31,31 0 1,0 62,0 a31,31 0 1,0 -62,0" />
+              <group android:translateX="30.800" android:translateY="30.800" android:scaleX="1.45" android:scaleY="1.45">
+                  <path android:strokeColor="#8B5CF6" android:strokeWidth="2" android:fillColor="#00000000"
+                      android:pathData="M11,3 H21 A8,8 0 0 1 29,11 V21 A8,8 0 0 1 21,29 H11 A8,8 0 0 1 3,21 V11 A8,8 0 0 1 11,3 Z" />
+                  <path android:fillColor="#8B5CF6" android:pathData="M8,12 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+                  <path android:strokeColor="#8B5CF6" android:strokeWidth="1.6" android:fillColor="#00000000" android:pathData="M18,12 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+                  <path android:strokeColor="#8B5CF6" android:strokeWidth="1.6" android:fillColor="#00000000" android:pathData="M8,21 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+                  <path android:fillColor="#8B5CF6" android:pathData="M18,21 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+              </group>
+          </vector>
+          EOF_FILE_10
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_FILE_11'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE_11
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml <<'EOF_FILE_12'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE_12
+          echo "Project files:"; find . -path ./.git -prune -o -type f -not -path "./app/src/main/assets/*" -print | sort | head -60
+
+      - name: Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Name the file
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/OMR-PRO-CHECK.apk
+          ls -la out
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OMR-PRO-CHECK-apk
+          path: out/OMR-PRO-CHECK.apk
